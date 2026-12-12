@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-Smart-bulb status broker — anvil :9130.
+Smart-bulb status broker. acer :9130 is the sole writer (RFC-2026-001).
 
-Single writer to the Tapo L530 bulb (192.168.1.225). Owns the base state, the
-pattern library, and a priority mutex so only one pattern drives the bulb at a
-time. Hermes emits events; waybar and anything else read /status.
+One Tapo L530 session owner. Hermes and the bar send state. The worker
+is the only thing that talks to the bulb.
 
-Endpoints:
-  GET /status            -> {"state","since","seq","connected","uptime"}
-  GET /bar               -> {"text","class","tooltip"}   (waybar custom module)
-  GET /set/<state>       -> set state, return /bar JSON
-  POST /state {"state":} -> set state, return /status JSON
+A reused Tapo session accepts later commands and then stops moving the
+lamp after a colour-mode change. Reconnect on each new state. Do not
+remove that.
 
-States: idle, working, needs_input, done, error, off, mail_checked, git_updated, backup_fail
+Stale working / needs_input older than 5 minutes returns to idle.
+Error stays until something else is requested.
 """
 from __future__ import annotations
 
@@ -28,6 +26,12 @@ HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
 HOST, PORT = "0.0.0.0", 9130
 START = time.time()
+STALE_EXPIRY_SECONDS = 300
+
+# States that should play again even if already current.
+REPLAY = frozenset({"done", "needs_input", "mail_checked", "git_updated", "backup_fail"})
+# One-shot flashes. The lamp parks, and the status follows.
+RETURN_IDLE = frozenset({"needs_input", "mail_checked", "git_updated", "done"})
 
 
 def load_env() -> dict:
@@ -37,11 +41,11 @@ def load_env() -> dict:
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            k, v = line.split("=", 1)
-            cfg[k.strip()] = v.strip().strip('"').strip("'")
-    for k in ("SMARTBULB_TAPO_USER", "SMARTBULB_TAPO_PASS", "SMARTBULB_IP"):
-        if os.environ.get(k):
-            cfg[k] = os.environ[k]
+            key, value = line.split("=", 1)
+            cfg[key.strip()] = value.strip().strip('"').strip("'")
+    for key in ("SMARTBULB_TAPO_USER", "SMARTBULB_TAPO_PASS", "SMARTBULB_IP"):
+        if os.environ.get(key):
+            cfg[key] = os.environ[key]
     return cfg
 
 
@@ -50,72 +54,42 @@ IP = CFG.get("SMARTBULB_IP", "192.168.1.225")
 USER = CFG.get("SMARTBULB_TAPO_USER", "")
 PASS = CFG.get("SMARTBULB_TAPO_PASS", "")
 
-# ── Pattern library ──────────────────────────────────────────────────────────
-# Each pattern = {"loop": bool, "steps": [(kind, params, hold_seconds), ...]}
-# kind: "ct"  -> (kelvin, brightness)
-#       "hue" -> (hue, saturation, brightness)
-#       "off" -> ()
-# Every non-loop pattern must end parked at base state (cool white, bri 5).
+# kind is ct (kelvin, brightness), hue (hue, saturation, brightness), or off.
+# Brightness is 1-100. Idle is 5. Working only moves 5 to 11, same colour.
 BASE = ("ct", (4000, 5), 0)
-
 PATTERNS: dict[str, dict] = {
-    "idle": {
-        "loop": False,
-        "steps": [BASE],
-    },
+    "idle": {"loop": False, "steps": [BASE]},
     "working": {
-        "loop": False,
-        "steps": [BASE],
+        "loop": True,
+        "steps": [("ct", (4000, 5), 2.4), ("ct", (4000, 11), 2.4)],
     },
-    "needs_input": {
-        "loop": False,
-        "steps": [("hue", (0, 100, 100), 0.5), BASE],
-    },
+    "needs_input": {"loop": False, "steps": [("hue", (0, 100, 70), 0.6), BASE]},
     "done": {
         "loop": False,
         "steps": (
-            [("ct", (4000, 21), 0.3), ("hue", (0, 100, 100), 0.3)] * 5
-            + [("hue", (120, 100, 100), 0.8), BASE]
+            [("ct", (4000, 21), 0.3), ("hue", (0, 100, 70), 0.3)] * 2
+            + [BASE]
         ),
     },
     "error": {
         "loop": False,
-        "steps": (
-            [("hue", (0, 100, 100), 0.5), ("off", (), 0.3)] * 2 + [BASE]
-        ),
+        "steps": ([("hue", (0, 100, 70), 0.5), ("off", (), 0.3)] * 2 + [BASE]),
     },
-    "off": {
-        "loop": False,
-        "steps": [("off", (), 0)],
-    },
-    "mail_checked": {
-        "loop": False,
-        "steps": [
-            ("hue", (240, 100, 100), 0.3),    # blue flash
-            BASE
-        ],
-    },
-    "email": {
-        "loop": False,
-        "steps": [
-            ("hue", (240, 100, 100), 0.5),    # blue flash (new mail)
-            BASE
-        ],
-    },
-    "git_updated": {
-        "loop": False,
-        "steps": [
-            ("hue", (120, 100, 100), 0.3),    # green flash  
-            BASE
-        ],
-    },
+    "off": {"loop": False, "steps": [("off", (), 0)]},
+    "mail_checked": {"loop": False, "steps": [("hue", (240, 80, 40), 0.4), BASE]},
+    "git_updated": {"loop": False, "steps": [("hue", (120, 80, 40), 0.4), BASE]},
     "backup_fail": {
         "loop": False,
-        "steps": [
-            ("hue", (0, 100, 100), 0.2), ("hue", (0, 0, 0), 0.1),  # red flash
-            ("hue", (240, 100, 100), 0.2), ("hue", (0, 0, 0), 0.1),  # blue flash
-            BASE
-        ],
+        "steps": (
+            [
+                ("hue", (0, 100, 100), 0.08),
+                ("hue", (0, 1, 100), 0.04),
+                ("hue", (240, 100, 100), 0.08),
+                ("hue", (0, 1, 100), 0.04),
+            ]
+            * 8
+            + [BASE]
+        ),
     },
 }
 
@@ -127,216 +101,247 @@ LABELS = {
     "error": "error",
     "off": "off",
     "mail_checked": "MAIL CHECKED",
-    "email": "you have email",
     "git_updated": "GIT UPDATED",
     "backup_fail": "BACKUP FAILED",
 }
 
-# ── Shared state (HTTP thread <-> asyncio worker) ────────────────────────────
 _lock = threading.Lock()
-_desired = {"state": "idle", "seq": 0}
+_desired = {"state": "idle", "seq": 0, "since": time.time()}
 _applied = {"state": "idle", "since": time.time(), "connected": False}
+_backup_fail_state = {"active": False, "last_flash": 0.0, "end_time": 0.0}
 
-# Backup fail tracking: triggers police light flash every 10 min for 1 hour
-_backup_fail_state = {"active": False, "last_flash": 0, "end_time": 0}
+PRECEDENCE = {
+    "off": 0,
+    "idle": 1,
+    "done": 1,
+    "error": 2,
+    "backup_fail": 2,
+    "working": 3,
+    "mail_checked": 3,
+    "git_updated": 3,
+    "needs_input": 4,
+}
 
 
-# Precedence: higher number = higher priority. needs_input sticks until cleared.
-PRECEDENCE = {"off": 0, "idle": 1, "done": 1, "error": 2, "working": 3, "needs_input": 4, "mail_checked": 3, "git_updated": 3, "backup_fail": 2, "email": 3}
+def _clear_backup() -> None:
+    _backup_fail_state["active"] = False
+    _backup_fail_state["last_flash"] = 0.0
+    _backup_fail_state["end_time"] = 0.0
 
-def set_state(state: str) -> bool:
+
+def set_state(state: str) -> tuple[bool, str]:
+    """Return (ok, reason). reason is empty on success."""
     if state not in PATTERNS:
-        return False
+        return False, "invalid state"
     with _lock:
-        cur = _desired["state"]
-        # needs_input is sticky: only a same-or-higher precedence state can override it
-        if cur == "needs_input" and PRECEDENCE.get(state, 0) < PRECEDENCE["needs_input"]:
-            return False
+        current = _desired["state"]
+        if (
+            current == "needs_input"
+            and state not in ("idle", "off")
+            and PRECEDENCE.get(state, 0) < PRECEDENCE["needs_input"]
+        ):
+            return False, "needs_input sticky"
+        if state == current and state not in REPLAY:
+            return True, ""
+        now = time.time()
         _desired["state"] = state
         _desired["seq"] += 1
-        # Start backup_fail timer when triggered
+        _desired["since"] = now
         if state == "backup_fail":
             _backup_fail_state["active"] = True
-            _backup_fail_state["last_flash"] = time.time()
-            _backup_fail_state["end_time"] = time.time() + 3600  # 1 hour
-            # Log the event for catch-up reporting
-            try:
-                import subprocess
-                subprocess.run(["python3", str(HERE / "log_backup_event.py")], check=False)
-            except Exception:
-                pass  # Don't fail the state change if logging fails
-    return True
+            _backup_fail_state["last_flash"] = now
+            _backup_fail_state["end_time"] = now + 3600
+        elif _backup_fail_state["active"]:
+            _clear_backup()
+    return True, ""
+
+
+def _expire_locked(now: float) -> None:
+    state = _desired["state"]
+    if state in ("working", "needs_input") and now - _desired["since"] > STALE_EXPIRY_SECONDS:
+        _desired["state"] = "idle"
+        _desired["seq"] += 1
+        _desired["since"] = now
+
+
+def _arm_backup_repeat(now: float) -> None:
+    """Pulse again every 10 minutes while the hour is open. Caller holds the lock."""
+    if not _backup_fail_state["active"]:
+        return
+    if _desired["state"] != "backup_fail":
+        _clear_backup()
+        return
+    if now >= _backup_fail_state["end_time"]:
+        _clear_backup()
+        _desired["state"] = "idle"
+        _desired["seq"] += 1
+        _desired["since"] = now
+        return
+    if now - _backup_fail_state["last_flash"] >= 600:
+        _backup_fail_state["last_flash"] = now
+        _desired["seq"] += 1
+        _desired["since"] = now
 
 
 def snapshot() -> dict:
     with _lock:
-        backup_info = {
-            "active": _backup_fail_state["active"],
-            "started_at": _backup_fail_state["last_flash"] if _backup_fail_state["active"] else None,
-            "end_time": _backup_fail_state["end_time"] if _backup_fail_state["active"] else None,
-        }
+        active = _backup_fail_state["active"]
         return {
-            "state": _desired["state"],          # desired (what Hermes/waybar asked for)
-            "applied": _applied["state"],         # what the bulb is actually doing
+            "state": _desired["state"],
+            "applied": _applied["state"],
             "since": _applied["since"],
             "seq": _desired["seq"],
             "connected": _applied["connected"],
             "uptime": round(time.time() - START, 1),
-            "backup_fail_active": backup_info,
+            "backup_fail_active": {
+                "active": active,
+                "started_at": _backup_fail_state["last_flash"] if active else None,
+                "end_time": _backup_fail_state["end_time"] if active else None,
+            },
         }
 
 
-# ── Bulb worker (asyncio) ────────────────────────────────────────────────────
 async def _apply(dev, kind: str, params: tuple) -> None:
     if kind == "off":
         await dev.off()
-    elif kind == "ct":
-        k, b = params
-        await dev.set().on().color_temperature(k).brightness(b).send(dev)
-    elif kind == "hue":
-        h, s, b = params
-        await dev.set().on().hue_saturation(h, s).brightness(b).send(dev)
+        return
+    if kind == "ct":
+        kelvin, brightness = params
+        await dev.set().on().color_temperature(kelvin).brightness(brightness).send(dev)
+        return
+    if kind == "hue":
+        hue, saturation, brightness = params
+        await dev.set().on().hue_saturation(hue, saturation).brightness(brightness).send(dev)
+        return
+    raise ValueError(f"unknown step {kind}")
 
 
 async def _run_pattern(dev, state: str, seq: int) -> None:
-    pat = PATTERNS[state]
+    pattern = PATTERNS[state]
     while True:
-        for kind, params, hold in pat["steps"]:
+        for kind, params, hold in pattern["steps"]:
             with _lock:
                 if _desired["seq"] != seq:
                     return
-            try:
-                await _apply(dev, kind, params)
-            except Exception:
-                pass
+            await _apply(dev, kind, params)
             if hold > 0:
                 await asyncio.sleep(hold)
         with _lock:
-            _applied["state"] = state
-            _applied["since"] = time.time()
             if _desired["seq"] != seq:
                 return
-        if not pat["loop"]:
-            # Non-loop patterns that should auto-return to idle
-            if state in ("needs_input", "mail_checked", "git_updated", "email"):
-                with _lock:
-                    _desired["state"] = "idle"
-                    _desired["seq"] += 1
+            _applied["state"] = state
+            _applied["since"] = time.time()
+            if not pattern["loop"] and state in RETURN_IDLE:
+                _desired["state"] = "idle"
+                _desired["seq"] += 1
+                _desired["since"] = time.time()
+                return
+        if not pattern["loop"]:
             return
 
 
-async def _worker() -> None:
-    global _backup_fail_state
+async def _connect():
     from tapo import ApiClient
 
+    return await ApiClient(USER, PASS).l530(IP)
+
+
+async def _worker() -> None:
     dev = None
     last_seq = -1
-    cur = None
+    task = None
     fails = 0
     while True:
-        try:
-            if dev is None:
-                if not USER or not PASS:
-                    with _lock:
-                        _applied["connected"] = False
-                    await asyncio.sleep(5)
-                    continue
-                dev = await ApiClient(USER, PASS).l530(IP)
+        if dev is None:
+            if not USER or not PASS:
+                with _lock:
+                    _applied["connected"] = False
+                await asyncio.sleep(5)
+                continue
+            try:
+                dev = await _connect()
                 with _lock:
                     _applied["connected"] = True
                 fails = 0
-        except Exception:
-            dev = None
-            with _lock:
-                _applied["connected"] = False
-            await asyncio.sleep(5)
-            continue
+            except Exception:
+                dev = None
+                with _lock:
+                    _applied["connected"] = False
+                await asyncio.sleep(5)
+                continue
 
-        # Handle periodic backup_fail flashing (every 10 minutes for 1 hour)
-        now = time.time()
         with _lock:
+            now = time.time()
+            _expire_locked(now)
+            _arm_backup_repeat(now)
             state = _desired["state"]
             seq = _desired["seq"]
-            backup_active = _backup_fail_state["active"]
-            backup_end = _backup_fail_state["end_time"]
-            backup_last = _backup_fail_state["last_flash"]
-        
-        if backup_active:
-            if backup_end > now and (now - backup_last >= 600):
-                # Time for another flash
-                with _lock:
-                    _backup_fail_state["last_flash"] = now
-                    seq += 1
-                if cur and not cur.done():
-                    cur.cancel()
-                cur = asyncio.create_task(_run_pattern(dev, "backup_fail", seq))
-            elif backup_end <= now:
-                # End of 1-hour period - clear backup state and return to idle
-                with _lock:
-                    _backup_fail_state = {"active": False, "last_flash": 0, "end_time": 0}
-                    if _desired["state"] not in ("working", "needs_input"):
-                        _desired["state"] = "idle"
-                        _desired["seq"] += 1
-        else:
-            if seq != last_seq:
-                last_seq = seq
-                if cur and not cur.done():
-                    cur.cancel()
-                # Reconnect for every state change: a reused Tapo session silently
-                # accepts commands but stops actuating after colour-mode switches.
+
+        if seq != last_seq:
+            last_seq = seq
+            if task and not task.done():
+                task.cancel()
                 try:
-                    from tapo import ApiClient
-                    dev = await ApiClient(USER, PASS).l530(IP)
-                    with _lock:
-                        _applied["connected"] = True
+                    await task
+                except asyncio.CancelledError:
+                    pass
                 except Exception:
-                    dev = None
-                    with _lock:
-                        _applied["connected"] = False
-                    await asyncio.sleep(5)
-                    continue
-                cur = asyncio.create_task(_run_pattern(dev, state, seq))
-        
-        if cur and cur.done():
+                    pass
             try:
-                cur.result()
+                # Fresh session per state. See the module docstring.
+                dev = await _connect()
+                with _lock:
+                    _applied["connected"] = True
             except Exception:
+                dev = None
+                last_seq = -1
+                with _lock:
+                    _applied["connected"] = False
+                await asyncio.sleep(5)
+                continue
+            task = asyncio.create_task(_run_pattern(dev, state, seq))
+
+        if task and task.done():
+            try:
+                task.result()
+                fails = 0
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
                 fails += 1
+                print(f"bulb step failed: {exc!r}", flush=True)
         if fails >= 3:
             dev = None
             fails = 0
-        await asyncio.sleep(0.15)
+            last_seq = -1
+        await asyncio.sleep(0.2)
 
 
 def start_worker() -> None:
-    def runner():
-        asyncio.run(_worker())
-
-    threading.Thread(target=runner, daemon=True).start()
+    threading.Thread(target=lambda: asyncio.run(_worker()), daemon=True).start()
 
 
-# ── HTTP ─────────────────────────────────────────────────────────────────────
 def bar_json() -> str:
-    s = snapshot()
-    st = s["state"]
+    snap = snapshot()
+    state = snap["state"]
+    note = "" if snap["connected"] else "  (disconnected)"
     return json.dumps(
         {
             "text": "●",
-            "class": st,
-            "tooltip": f"smart bulb: {LABELS.get(st, st)}"
-            + ("" if s["connected"] else "  (disconnected)"),
+            "class": state,
+            "tooltip": f"smart bulb: {LABELS.get(state, state)}{note}",
         }
     )
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):  # silence default logging
+    def log_message(self, *_args):
         pass
 
-    def _send(self, code: int, body: str, ctype: str = "application/json") -> None:
+    def _send(self, code: int, body: str) -> None:
         data = body.encode()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -348,32 +353,39 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/bar":
             self._send(200, bar_json())
         elif path.startswith("/set/"):
-            state = path[len("/set/"):]
-            ok = set_state(state)
-            self._send(200 if ok else 400, bar_json() if ok else json.dumps({"error": "bad state", "valid": list(PATTERNS)}))
+            ok, reason = set_state(path[len("/set/"):])
+            if ok:
+                self._send(200, bar_json())
+            else:
+                self._send(400, json.dumps({"error": reason, "valid": sorted(PATTERNS)}))
         elif path in ("/", "/health"):
             self._send(200, json.dumps({"ok": True, "service": "smartbulb-broker"}))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] == "/state":
-            try:
-                n = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(n) or b"{}")
-                ok = set_state(body.get("state", ""))
-                self._send(200 if ok else 400, json.dumps(snapshot()))
-            except Exception as e:
-                self._send(400, json.dumps({"error": str(e)}))
-        else:
+        if self.path.split("?", 1)[0] != "/state":
             self._send(404, json.dumps({"error": "not found"}))
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            ok, reason = set_state(body.get("state", ""))
+        except Exception as exc:
+            self._send(400, json.dumps({"error": str(exc)}))
+            return
+        if ok:
+            self._send(200, json.dumps(snapshot()))
+        else:
+            self._send(400, json.dumps({"error": reason, "valid": sorted(PATTERNS)}))
 
 
 def main() -> None:
     start_worker()
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"smartbulb-broker listening on {HOST}:{PORT}  ip={IP}  creds={'yes' if USER and PASS else 'MISSING'}", flush=True)
-    srv.serve_forever()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    creds = "yes" if USER and PASS else "MISSING"
+    print(f"smartbulb-broker listening on {HOST}:{PORT}  ip={IP}  creds={creds}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# smartbulb — Tapo L530 status channel (anvil broker + waybar module)
+# smartbulb — Tapo L530 status channel (acer broker + waybar module)
 
 The smart bulb is a **live-work status channel**: the light shows what the agent is
 doing, and the waybar module mirrors it. Built 2026-10-04 (CHG: smartbulb broker).
@@ -6,12 +6,12 @@ doing, and the waybar module mirrors it. Built 2026-10-04 (CHG: smartbulb broker
 ## Architecture
 
 ```
-Hermes / anything ──HTTP──► anvil broker :9130 ──► Tapo L530 (192.168.1.225)
-waybar module (acer) ──GET /bar──► anvil :9130
+Hermes / anything ──HTTP──► acer broker :9130 ──► Tapo L530 (192.168.1.225)
+waybar module ──GET /bar──► 127.0.0.1:9130
 ```
 
-The **broker on anvil is the single writer** to the bulb. Everything else is a
-client. This keeps the bulb and the bar in sync from one source of truth.
+The **broker on acer is the single writer** (RFC-2026-001). Anvil's unit is
+installed and left inactive. Do not start a second broker.
 
 ## Components
 
@@ -50,14 +50,14 @@ To restore on a new box:
 || State | Bulb | waybar |
 ||---|---|---|
 || `idle` | cool white CT 4000, brightness 5 | dim grey ● |
-|| `working` | cool white breathe (5%↔35%) | blue pulse (2 s) |
+|| `working` | cool white breathe, brightness 5 to 11, same colour | blue pulse (2 s) |
 || `needs_input` | **white↔red flash** (0.5 s) | **red flash (0.5 s)** |
-|| `done` | white↔red ×5 → green → idle | brief green |
+|| `done` | white↔red ×2, then idle. No green hold. | brief |
 || `error` | red ×2 → idle | red solid |
 || `off` | bulb off | grey ● |
 || `mail_checked` | **blue flash** (0.5 s) | blue flash |
 || `git_updated` | **green flash** (0.5 s) | green flash |
-|| `backup_fail` | red↔blue police light (every 10 min for 1 hr) | police light |
+|| `backup_fail` | red, full-bright white, blue, full-bright white, eight times, then idle. Repeats every 10 min for 1 hr | police light |
 
 Precedence: `needs_input` should win over `working`. The broker applies the latest
 requested state (last-write-wins on a monotonically increasing `seq`).
@@ -66,7 +66,7 @@ requested state (last-write-wins on a monotonically increasing `seq`).
 
 - **mail_checked**: Blue flash when mail processing completes without user action needed
 - **git_updated**: Green flash when git operations complete successfully  
-- **backup_fail**: Police light pattern (red↔blue) that flashes every 10 minutes for 1 hour when backup fails. Triggered via `/set/backup_fail`.
+- **backup_fail**: Fast interceptor pattern, red, near-white, blue, near-white, eight times. Repeats every 10 minutes for 1 hour. Triggered via `/set/backup_fail`. The white step stays in colour mode (saturation 1, brightness 100) so the lamp does not log in again between flashes.
 
 ## API
 
@@ -127,7 +127,7 @@ selectors must be one percentage per block — `0%{} 50%{} 100%{}`, NOT `0%,50%{
 ~/.local/bin/waybar-bulb set idle
 
 # direct
-curl http://192.168.1.8:9130/set/needs_input
+curl http://127.0.0.1:9130/set/needs_input
 ```
 
 ## Hermes hook
